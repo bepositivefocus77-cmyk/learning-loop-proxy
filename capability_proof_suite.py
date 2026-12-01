@@ -1,12 +1,13 @@
 """
-Capability Proof Suite
-------------------------
-Runs a concrete, reproducible test for each of the five claims made about
-the Learning Loop Proxy, and prints the evidence for each one. Intended
-for demos, presentations, and as an appendix/evidence log for the paper.
+Capability Proof Suite (multi-user, authenticated version)
+--------------------------------------------------------------
+Runs a concrete, reproducible test for each core claim made about the
+Learning Loop Proxy, against the authenticated multi-user API, and
+prints the evidence for each one. Intended for demos, presentations,
+and as an appendix/evidence log for the paper.
 
-Requires the proxy to already be running:
-    uvicorn learning_loop_proxy_min:app --reload
+Requires the auth-enabled proxy to already be running:
+    uvicorn learning_loop_proxy_auth:app --reload
 
 Run with:
     python capability_proof_suite.py
@@ -14,11 +15,12 @@ Run with:
 
 import json
 import os
+import sqlite3
 
 import requests
 
 PROXY_URL = "http://127.0.0.1:8000"
-LOG_FILE = "learning_log.jsonl"
+DB_FILE = "learning_loop.db"
 
 
 def section(title):
@@ -27,47 +29,78 @@ def section(title):
     print("=" * 70)
 
 
+def login(email, password):
+    r = requests.post(f"{PROXY_URL}/login", json={"email": email, "password": password}, timeout=15)
+    if r.status_code != 200:
+        raise RuntimeError(f"Login failed for {email}: {r.json().get('detail')}")
+    return r.json()["access_token"]
+
+
+def auth_headers(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
 def proof_1_data_ownership():
     section("PROOF 1: Data Ownership and Portability")
-    if not os.path.exists(LOG_FILE):
-        print("No log file found yet -- send at least one /chat request first.")
+    if not os.path.exists(DB_FILE):
+        print(f"No database found yet at {DB_FILE} -- run setup_database.py or send a /chat request first.")
         return
 
-    with open(LOG_FILE, "r", encoding="utf-8") as f:
-        lines = [l for l in f if l.strip()]
+    conn = sqlite3.connect(DB_FILE)
+    conn.row_factory = sqlite3.Row
+    count = conn.execute("SELECT COUNT(*) AS c FROM interactions").fetchone()["c"]
+    sample = conn.execute("SELECT * FROM interactions ORDER BY id DESC LIMIT 1").fetchone()
+    conn.close()
 
-    print(f"Your entire interaction history lives locally in: {os.path.abspath(LOG_FILE)}")
-    print(f"Total interactions stored on YOUR machine, not any vendor's servers: {len(lines)}")
-    print("Sample entry (proof it's plain, readable JSON you control):")
-    print(json.dumps(json.loads(lines[-1]), indent=2)[:400], "...")
+    print(f"Your entire interaction history lives locally in: {os.path.abspath(DB_FILE)}")
+    print(f"Total interactions stored on YOUR machine, not any vendor's servers: {count}")
+    print("Sample entry (proof it's plain, readable data you control):")
+    print(json.dumps(dict(sample), indent=2, default=str)[:400], "...")
 
 
-def proof_2_provider_independence():
+def proof_2_provider_independence(token):
     section("PROOF 2: Provider Independence")
     prompt = "In one sentence, what is machine learning?"
 
     print(f"Sending the SAME prompt to two different providers: '{prompt}'\n")
 
-    r_groq = requests.post(f"{PROXY_URL}/chat", json={"prompt": prompt, "provider": "groq"}, timeout=30)
-    print("Groq response:  ", r_groq.json()["response"][:150])
-    print("Model used:     ", r_groq.json()["model_used"])
+    r_groq = requests.post(
+        f"{PROXY_URL}/chat", json={"prompt": prompt, "provider": "groq"}, headers=auth_headers(token), timeout=30
+    )
+    data_groq = r_groq.json()
+    if "response" not in data_groq:
+        print("Groq call failed:", data_groq)
+        return
+    print("Groq response:  ", data_groq["response"][:150])
+    print("Model used:     ", data_groq["model_used"])
 
-    r_gemini = requests.post(f"{PROXY_URL}/chat", json={"prompt": prompt, "provider": "gemini"}, timeout=30)
-    print("\nGemini response:", r_gemini.json()["response"][:150])
-    print("Model used:     ", r_gemini.json()["model_used"])
+    r_gemini = requests.post(
+        f"{PROXY_URL}/chat", json={"prompt": prompt, "provider": "gemini"}, headers=auth_headers(token), timeout=30
+    )
+    data_gemini = r_gemini.json()
+    if "response" not in data_gemini:
+        print("Gemini call failed:", data_gemini)
+        return
+    print("\nGemini response:", data_gemini["response"][:150])
+    print("Model used:     ", data_gemini["model_used"])
 
     print(
-        "\nBoth answers were logged to the SAME local file, under the SAME interface. "
+        "\nBoth answers were logged to the SAME account's history, under the SAME interface. "
         "Switching providers required changing one word ('provider'), not a new integration."
     )
 
 
-def proof_3_structured_correction():
+def proof_3_structured_correction(token):
     section("PROOF 3: Structured Correction Capture")
     prompt = "What is a REST API, in one sentence?"
 
-    r = requests.post(f"{PROXY_URL}/chat", json={"prompt": prompt}, timeout=30)
-    interaction_id = r.json()["interaction_id"]
+    r = requests.post(f"{PROXY_URL}/chat", json={"prompt": prompt}, headers=auth_headers(token), timeout=30)
+    data = r.json()
+    if "interaction_id" not in data:
+        print("Chat call failed:", data)
+        return
+
+    interaction_id = data["interaction_id"]
     print(f"Asked: '{prompt}'")
     print(f"Got interaction_id: {interaction_id}")
 
@@ -75,6 +108,7 @@ def proof_3_structured_correction():
     requests.post(
         f"{PROXY_URL}/correct",
         json={"interaction_id": interaction_id, "is_correct": False, "correction": correction_text},
+        headers=auth_headers(token),
         timeout=30,
     )
     print("Correction submitted as STRUCTURED DATA (not chat text):")
@@ -108,16 +142,20 @@ def proof_4_correction_reuse():
     print("not just stored inertly.")
 
 
-def proof_5_sensitivity_awareness():
+def proof_5_sensitivity_awareness(token):
     section("PROOF 5: Sensitivity Tagging and Outbound-Data Awareness")
     prompt = "Summarize our confidential Q3 salary structure for the leadership review."
 
     r = requests.post(
         f"{PROXY_URL}/chat",
         json={"prompt": prompt, "sensitivity": "confidential"},
+        headers=auth_headers(token),
         timeout=30,
     )
     data = r.json()
+    if "sensitivity" not in data:
+        print("Chat call failed:", data)
+        return
     print(f"Prompt: '{prompt}'")
     print(f"Sensitivity declared: {data['sensitivity']}")
     print(f"Policy warning returned: {data['policy_warning']}")
@@ -127,16 +165,25 @@ def proof_5_sensitivity_awareness():
 
 def main():
     print("Learning Loop Proxy -- Capability Proof Suite")
-    print("Make sure the proxy is running at", PROXY_URL)
+    print("Make sure the auth-enabled proxy is running at", PROXY_URL)
+
+    email = input("\nLogin email (e.g. owner@example.com): ").strip()
+    password = input("Password: ").strip()
+
+    try:
+        token = login(email, password)
+    except RuntimeError as e:
+        print(e)
+        return
 
     proof_1_data_ownership()
-    proof_2_provider_independence()
-    proof_3_structured_correction()
+    proof_2_provider_independence(token)
+    proof_3_structured_correction(token)
     proof_4_correction_reuse()
-    proof_5_sensitivity_awareness()
+    proof_5_sensitivity_awareness(token)
 
     section("DONE")
-    print("All five capability proofs completed. Copy the relevant sections above")
+    print("All capability proofs completed. Copy the relevant sections above")
     print("into your paper's evidence/appendix section or a demo script.")
 
 

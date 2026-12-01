@@ -78,6 +78,23 @@ def auth_headers():
     return {"Authorization": f"Bearer {st.session_state.token}"}
 
 
+PROVIDER_LABELS = {"groq": "Groq AI", "gemini": "Google Gemini", "unknown": "AI Service"}
+SENSITIVITY_LABELS = {
+    "public": "🌐 Public — safe to share anywhere",
+    "internal": "🏢 Internal — team use only",
+    "confidential": "🔒 Confidential — sensitive info",
+    "unclassified": "⚪ Not labeled",
+}
+
+
+def friendly_provider(p):
+    return PROVIDER_LABELS.get(p, p)
+
+
+def friendly_sensitivity(s):
+    return SENSITIVITY_LABELS.get(s, s)
+
+
 st.title("🤖 AI Assistant Manager")
 col_title, col_logout = st.columns([5, 1])
 with col_title:
@@ -87,6 +104,65 @@ with col_logout:
         st.session_state.token = None
         st.session_state.email = None
         st.rerun()
+
+st.divider()
+
+# ---------------------------------------------------------------------------
+# Ask the AI Assistant -- uses /chat-with-context so past corrections
+# automatically improve future answers, not just /chat
+# ---------------------------------------------------------------------------
+st.subheader("💬 Ask the AI Assistant")
+
+with st.form("ask_form", clear_on_submit=True):
+    ask_col1, ask_col2 = st.columns([3, 1])
+    with ask_col1:
+        new_prompt = st.text_input("Type a question for your AI assistant:")
+    with ask_col2:
+        sensitivity_choice = st.selectbox(
+            "Sensitivity",
+            ["Not labeled", "Public", "Internal", "Confidential"],
+            label_visibility="visible",
+        )
+    ask_submitted = st.form_submit_button("Ask")
+
+if ask_submitted and new_prompt.strip():
+    sensitivity_map = {
+        "Not labeled": None,
+        "Public": "public",
+        "Internal": "internal",
+        "Confidential": "confidential",
+    }
+    try:
+        r = requests.post(
+            f"{PROXY_URL}/chat-with-context",
+            json={"prompt": new_prompt, "sensitivity": sensitivity_map[sensitivity_choice]},
+            headers=auth_headers(),
+            timeout=30,
+        )
+    except requests.exceptions.ConnectionError:
+        st.error("Can't reach the AI assistant service. Make sure it's running.")
+        r = None
+
+    if r is not None:
+        if r.status_code == 429:
+            st.error(r.json().get("detail", "Daily message limit reached."))
+        elif r.status_code != 200:
+            st.error(f"Something went wrong ({r.status_code}): {r.json().get('detail', '')}")
+        else:
+            data = r.json()
+            st.success("Answer received:")
+            st.write(data["response"])
+            st.caption(
+                f"Answered by {friendly_provider(data['provider'])} · "
+                f"{data.get('messages_remaining_today', '?')} questions left today"
+            )
+            if data.get("context_used"):
+                st.caption(f"ℹ️ Improved using {len(data['context_used'])} past correction(s) you made before.")
+            if data.get("policy_warning"):
+                st.warning(f"⚠️ {data['policy_warning']}")
+            st.info("This new question now appears in 'Needs Your Review' below once you refresh the page.")
+
+st.divider()
 
 
 def load_data():
@@ -121,23 +197,6 @@ def load_data():
         df["timestamp"] = pd.to_datetime(df["timestamp"])
 
     return df
-
-
-PROVIDER_LABELS = {"groq": "Groq AI", "gemini": "Google Gemini", "unknown": "AI Service"}
-SENSITIVITY_LABELS = {
-    "public": "🌐 Public — safe to share anywhere",
-    "internal": "🏢 Internal — team use only",
-    "confidential": "🔒 Confidential — sensitive info",
-    "unclassified": "⚪ Not labeled",
-}
-
-
-def friendly_provider(p):
-    return PROVIDER_LABELS.get(p, p)
-
-
-def friendly_sensitivity(s):
-    return SENSITIVITY_LABELS.get(s, s)
 
 
 df = load_data()
