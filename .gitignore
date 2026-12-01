@@ -15,3 +15,5 @@ learning_loop.db
 # Editor/OS files
 .vscode/
 .DS_Store
+.env
+.venv/
